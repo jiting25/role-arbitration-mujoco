@@ -22,6 +22,7 @@ class PandaOSC:
         self.kp_null = kp_null
         self.kd_null = kd_null
         self.reg_eps = reg_eps
+        self._renderer = None
 
     # ---- state readout ----
     def ee_position(self):
@@ -75,3 +76,10 @@ class PandaOSC:
     def step(self, tau):
         self.data.ctrl[:] = tau
         mujoco.mj_step(self.model, self.data)
+
+    # ---- offscreen rendering (for video export) ----
+    def render_frame(self, camera="side", width=640, height=480):
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, height=height, width=width)
+        self._renderer.update_scene(self.data, camera=camera)
+        return self._renderer.render()

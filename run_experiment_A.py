@@ -9,9 +9,13 @@ Three controllers are compared (Remark 3 of the paper):
   IMP - standard Cartesian impedance control
   MG  - manual guidance (pure admittance, no restoring stiffness)
 """
+import os
+import shutil
+import subprocess
 import sys
 import numpy as np
 import matplotlib.pyplot as plt
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, "src")
 
@@ -40,12 +44,16 @@ T_PAUSE = 0.5
 T_RETURN = 3.0
 CONTROL_DECIMATION = 5  # control/game update at physics_rate / this (100 Hz at dt=0.002)
 
+VIDEO_FPS = 30
+FRAMES_DIR = "results/_frames"
+VIDEOS_DIR = "results/videos"
+
 
 def active_goal(t):
     return TARGET if t < (T_REACH + T_PAUSE) else START
 
 
-def run_trial(mode: str, human: ScriptedHuman):
+def run_trial(mode: str, human: ScriptedHuman, record: bool = False):
     robot = PandaOSC(MODEL_PATH)
     nominal_path = build_nominal_path(
         START, TARGET, OBSTACLE_CENTER, OBSTACLE_RADIUS,
@@ -63,6 +71,16 @@ def run_trial(mode: str, human: ScriptedHuman):
     ur = np.zeros(3)
     alpha = None
     step = 0
+
+    frame_dir = None
+    frame_skip = 0
+    frame_count = 0
+    if record:
+        frame_dir = os.path.join(FRAMES_DIR, mode)
+        if os.path.isdir(frame_dir):
+            shutil.rmtree(frame_dir)
+        os.makedirs(frame_dir, exist_ok=True)
+        frame_skip = max(1, round(1.0 / (VIDEO_FPS * robot.model.opt.timestep)))
 
     n_steps = int(round(duration / robot.model.opt.timestep))
     for step in range(n_steps):
@@ -95,7 +113,34 @@ def run_trial(mode: str, human: ScriptedHuman):
         tau, _ = robot.compute_torque(xddot_cmd)
         robot.step(tau)
 
-    return log, nominal_path
+        if record and step % frame_skip == 0:
+            frame = robot.render_frame()
+            img = Image.fromarray(frame)
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([(0, 0), (70, 26)], fill=(0, 0, 0))
+            draw.text((6, 5), mode, fill=(255, 255, 255))
+            img.save(os.path.join(frame_dir, f"frame_{frame_count:05d}.png"))
+            frame_count += 1
+
+    video_path = None
+    if record:
+        video_path = encode_video(frame_dir, mode)
+
+    return log, nominal_path, video_path
+
+
+def encode_video(frame_dir, mode):
+    os.makedirs(VIDEOS_DIR, exist_ok=True)
+    output_path = os.path.join(VIDEOS_DIR, f"{mode}.mp4")
+    cmd = [
+        "ffmpeg", "-y", "-framerate", str(VIDEO_FPS),
+        "-i", os.path.join(frame_dir, "frame_%05d.png"),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        output_path,
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return output_path
 
 
 def summarize(name, log):
@@ -119,17 +164,48 @@ def main():
     ])
     human = ScriptedHuman(Kh_true, hidden_path)
 
+    record = "--novideo" not in sys.argv
+
     results = {}
     logs = {}
     nominal = None
+    video_paths = {}
     print("Running Experiment A (obstacle unknown to the human)...")
     for mode in ["RA", "IMP", "MG"]:
-        log, nominal_path = run_trial(mode, human)
+        log, nominal_path, video_path = run_trial(mode, human, record=record)
         logs[mode] = log
         nominal = nominal_path
+        video_paths[mode] = video_path
         results[mode] = summarize(mode, log)
 
     make_plots(logs, nominal, results)
+
+    if record:
+        combined = make_side_by_side_video(video_paths)
+        shutil.rmtree(FRAMES_DIR, ignore_errors=True)
+        print(f"Saved per-controller videos in {VIDEOS_DIR}/ and combined comparison video: {combined}")
+
+
+def make_side_by_side_video(video_paths):
+    """Stack RA | IMP | MG videos horizontally into one shareable comparison
+    video (labels are already burned into each frame in run_trial)."""
+    output_path = os.path.join(VIDEOS_DIR, "comparison_side_by_side.mp4")
+    modes = ["RA", "IMP", "MG"]
+    inputs = []
+    for m in modes:
+        inputs += ["-i", video_paths[m]]
+
+    filter_complex = "".join(f"[{i}:v]" for i in range(len(modes))) + f"hstack=inputs={len(modes)}[out]"
+
+    cmd = [
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", filter_complex,
+        "-map", "[out]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        output_path,
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return output_path
 
 
 def make_plots(logs, nominal_path, results):
